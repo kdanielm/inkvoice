@@ -1,6 +1,14 @@
+/** Whether a value is one email address, by the loose check below. */
+export function isEmailAddress(value: string): boolean {
+  return value.length <= MAX_ADDRESS_LENGTH && ADDRESS_RE.test(value);
+}
+
 // A loose check that catches typos without rejecting real addresses: one @,
 // no spaces or list separators, and a dot in the domain.
-const ADDRESS_RE = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
+const ADDRESS_RE = /^[^\s@,;<>"]+@[^\s@,;<>".]+(?:\.[^\s@,;<>".]+)+$/;
+
+/** The longest address mail servers take (RFC 5321). */
+const MAX_ADDRESS_LENGTH = 254;
 
 /** The most copy (CC or BCC) addresses one email takes. */
 export const MAX_CC = 10;
@@ -14,13 +22,40 @@ export function parseAddressList(value: string): string[] | null {
   const list: string[] = [];
   for (const part of value.split(/[\s,;]+/)) {
     if (!part) continue;
-    if (!ADDRESS_RE.test(part)) return null;
+    if (!isEmailAddress(part)) return null;
     const key = part.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     list.push(part);
   }
   return list;
+}
+
+/** The most extra addresses a customer has. An invoice can go to all of them and the main one. */
+export const MAX_EXTRA_EMAILS = 10;
+
+/** Whether a value is empty or a list of at most `max` addresses. */
+export function isAddressList(value: string | null | undefined, max: number): boolean {
+  const list = parseAddressList(value ?? "");
+  return list !== null && list.length <= max;
+}
+
+/**
+ * Who an invoice's emails go to: the customer's addresses picked on it, the
+ * main one first, or only the main one when none are picked. A picked address
+ * the customer no longer has gives way to the main one.
+ */
+export function invoiceRecipients(
+  customer: { email: string | null; extra_emails: string | null },
+  emailTo: string | null,
+): string[] {
+  const picked = new Set((parseAddressList(emailTo ?? "") ?? []).map((a) => a.toLowerCase()));
+  const extras = (parseAddressList(customer.extra_emails ?? "") ?? []).filter((a) =>
+    picked.has(a.toLowerCase()),
+  );
+  // Nothing picked, the main one picked, or a picked one gone.
+  const withMain = picked.size === 0 || extras.length < picked.size;
+  return customer.email && withMain ? [customer.email, ...extras] : extras;
 }
 
 /** A copy list (CC or BCC) a send request asks for, or the error to answer with. */

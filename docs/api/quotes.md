@@ -158,8 +158,9 @@ Like [an invoice's PDF](./invoices.md#download-pdf).
 POST /api/v1/quotes/:id/email-draft
 ```
 
-The email **Send** would send now: `number`, `subject`, the plain-text `body` and `pdf_file`
-(`{ "name" }` of the quote PDF, or `null` without a PDF renderer). Nothing is sent or published, but a quote without a share token gets one, so the text carries the link the
+The email **Send** would send now: `number`, `subject`, the plain-text `body`, `pdf_file`
+(`{ "name" }` of the quote PDF, or `null` without a PDF renderer) and `global_bcc` (the addresses
+of the `email_bcc` setting). Nothing is sent or published, but a quote without a share token gets one, so the text carries the link the
 email will have.
 
 ## Accept
@@ -192,5 +193,7 @@ quote's tax-inclusive pricing, service date and tags.
 ## Next Quote Number
 
 ```
-GET /api/v1/quotes/next-number
+GET /api/v1/quotes/next-number?customer_id=...
 ```
+
+`customer_id` is optional. It fills in `{CUSTOMER}` when the number pattern has it.

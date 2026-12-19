@@ -196,6 +196,84 @@ describe("E-invoice emission", () => {
     expect((await authed("/api/v1/invoices/nope/einvoice/check")).status).toBe(404);
   });
 
+  test("an XML download works for a number outside Latin-1", async () => {
+    const pattern = (value: string) =>
+      authed("/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify({ invoice_number_pattern: value }),
+      });
+    await pattern("ŞA-{SEQ4}");
+    const inv = await authed("/api/v1/invoices", {
+      method: "POST",
+      body: JSON.stringify({
+        customer_id: customerId,
+        issue_date: "2026-08-01",
+        currency: "EUR",
+        items: [{ description: "Beratung", quantity: 1, unit_price: 100 }],
+      }),
+    });
+    const { id } = ((await inv.json()) as any).data;
+    await authed(`/api/v1/invoices/${id}/mark-sent`, { method: "POST" });
+    await pattern("");
+    const res = await authed(`/api/v1/invoices/${id}/xml/xrechnung-ubl`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toBe(
+      "attachment; filename=\"_A-0001-xrechnung-ubl.xml\"; filename*=UTF-8''%C5%9EA-0001-xrechnung-ubl.xml",
+    );
+  });
+
+  // An invoice over 119.00, sent; `pay` records a payment and `amounts` makes
+  // the e-invoice and reads its total, prepaid amount and amount due.
+  async function sentInvoice(fields: Record<string, unknown> = {}) {
+    const post = async (path: string, body: unknown = {}) => {
+      const res = await authed(path, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status).toBeLessThan(300);
+      return ((await res.json()) as any).data;
+    };
+    const { id } = await post("/api/v1/invoices", {
+      customer_id: customerId,
+      issue_date: "2026-12-18",
+      due_date: "2027-01-01",
+      currency: "EUR",
+      items: [{ description: "Beratung", quantity: 1, unit_price: 100, tax_rate: 19 }],
+      ...fields,
+    });
+    await post(`/api/v1/invoices/${id}/mark-sent`);
+    return {
+      pay: (amount: number, payment_date: string, extra = {}) =>
+        post(`/api/v1/invoices/${id}/payments`, { amount, payment_date, ...extra }),
+      amounts: async () => {
+        const { xml } = await post(`/api/v1/invoices/${id}/einvoice/emit`);
+        return xml.match(/(?<=<ram:(?:GrandTotal|TotalPrepaid|DuePayable)Amount>)[^<]+/g);
+      },
+    };
+  }
+
+  test("payments up to the invoice date come off the amount due, later ones don't", async () => {
+    const { pay, amounts } = await sentInvoice();
+    expect(await amounts()).toEqual(["119.00", "119.00"]);
+    await pay(40, "2026-12-17");
+    expect(await amounts()).toEqual(["119.00", "40.00", "79.00"]);
+    await pay(9, "2026-12-18");
+    expect(await amounts()).toEqual(["119.00", "49.00", "70.00"]);
+    await pay(70, "2026-12-19");
+    expect(await amounts()).toEqual(["119.00", "49.00", "70.00"]);
+  });
+
+  test("nothing is due once the invoice was paid in advance, also with a discount or too much", async () => {
+    const overpaid = await sentInvoice();
+    await overpaid.pay(120, "2026-12-17");
+    expect(await overpaid.amounts()).toEqual(["119.00", "119.00", "0.00"]);
+
+    const discounted = await sentInvoice({
+      cash_discount_type: "percentage",
+      cash_discount_value: 2,
+      cash_discount_days: 7,
+    });
+    await discounted.pay(116.62, "2026-12-18", { apply_cash_discount: true });
+    expect(await discounted.amounts()).toEqual(["119.00", "119.00", "0.00"]);
+  });
+
   test("list + download records", async () => {
     const list = await authed(`/api/v1/invoices/${invoiceId}/einvoices`);
     expect(list.status).toBe(200);

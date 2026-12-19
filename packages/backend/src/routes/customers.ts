@@ -10,6 +10,7 @@ import type { Customer } from "../types/customer";
 import { buildCsv, type CsvColumn, csvHeaders } from "../utils/csv";
 import { parseCsv } from "../utils/csv-parser";
 import { todayIso } from "../utils/date";
+import { isAddressList, isEmailAddress, MAX_EXTRA_EMAILS } from "../utils/email-address";
 import { RENDERED_DOCUMENT_CSP } from "../utils/html";
 import { publicOrigin } from "../utils/public-origin";
 
@@ -46,6 +47,7 @@ const customerCsvColumns: CsvColumn<Customer>[] = [
   { header: "Name", key: "name" },
   { header: "Contact Person", key: "contact_person" },
   { header: "Email", key: "email" },
+  { header: "Extra Emails", key: "extra_emails" },
   { header: "Phone", key: "phone" },
   { header: "Address Line 1", key: "address_line1" },
   { header: "Address Line 2", key: "address_line2" },
@@ -157,6 +159,14 @@ const customerSchema = z.object({
   name: z.string().min(1).max(255),
   contact_person: z.string().max(255).optional().or(z.literal("")),
   email: z.string().email().optional().or(z.literal("")),
+  extra_emails: z
+    .string()
+    .max(3000)
+    .refine(
+      (value) => isAddressList(value, MAX_EXTRA_EMAILS),
+      `Enter up to ${MAX_EXTRA_EMAILS} email addresses, separated by commas`,
+    )
+    .nullish(),
   phone: z.string().max(50).optional().or(z.literal("")),
   address_line1: z.string().max(255).optional().or(z.literal("")),
   address_line2: z.string().max(255).optional().or(z.literal("")),
@@ -266,6 +276,7 @@ const CUSTOMER_FIELDS = [
   "name",
   "contact_person",
   "email",
+  "extra_emails",
   "phone",
   "address_line1",
   "address_line2",
@@ -371,8 +382,12 @@ customers.post("/import", requirePermission("customers", "create"), async (c) =>
       errors.push({ row: idx + 2, reason: "Missing required field 'name'" });
       return;
     }
-    if (customer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) {
+    if (customer.email && !isEmailAddress(customer.email)) {
       errors.push({ row: idx + 2, reason: `Invalid email: ${customer.email}` });
+      return;
+    }
+    if (!isAddressList(customer.extra_emails, MAX_EXTRA_EMAILS)) {
+      errors.push({ row: idx + 2, reason: `Invalid extra emails: ${customer.extra_emails}` });
       return;
     }
     validRows.push(customer);

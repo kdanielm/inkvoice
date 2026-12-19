@@ -14,6 +14,7 @@ import {
   listEinvoiceRecords,
 } from "../services/einvoice.service";
 import { combinedTaxIssue } from "../services/einvoice-validator.service";
+import { attachmentDisposition } from "../services/html-pdf.service";
 import * as invoiceService from "../services/invoice.service";
 import {
   INVOICE_IMPORT_FIELDS,
@@ -33,7 +34,7 @@ import type { Invoice } from "../types/invoice";
 import { buildCsv, type CsvColumn, csvHeaders } from "../utils/csv";
 import { parseCsv } from "../utils/csv-parser";
 import { todayIso } from "../utils/date";
-import { readBcc, readCc } from "../utils/email-address";
+import { isAddressList, MAX_EXTRA_EMAILS, readBcc, readCc } from "../utils/email-address";
 import { RENDERED_DOCUMENT_CSP } from "../utils/html";
 import { isDraftNumber } from "../utils/invoice-number";
 import { publicOrigin } from "../utils/public-origin";
@@ -404,6 +405,16 @@ const invoiceFields = z.object({
   prices_include_tax: z.boolean().optional(),
   locale: z.string().max(10).optional().nullable(),
   template_id: z.string().optional().nullable(),
+  // Which of the customer's addresses it goes to. On update, an omitted field
+  // keeps the stored ones and null goes back to the main address.
+  email_to: z
+    .string()
+    .max(3000)
+    .refine(
+      (value) => isAddressList(value, MAX_EXTRA_EMAILS + 1),
+      `Enter up to ${MAX_EXTRA_EMAILS + 1} email addresses, separated by commas`,
+    )
+    .nullish(),
   tags: z.array(z.string().trim().min(1).max(50)).max(30).optional(),
   items: z.array(itemSchema).min(1),
 });
@@ -758,7 +769,7 @@ invoices.get("/:id/xml/:profileId", requirePermission("invoices", "read"), (c) =
     c.header("Content-Type", profile.getMimeType());
     c.header(
       "Content-Disposition",
-      `attachment; filename="${data.invoice_number}-${profileId}.xml"`,
+      attachmentDisposition(`${data.invoice_number}-${profileId}.xml`),
     );
     return c.body(xml);
   } catch (err: any) {

@@ -27,8 +27,10 @@ import type { XmlInvoiceData } from "../xml/types";
 // Lightweight A4 renderer for the ZUGFeRD hybrid PDF. It embeds the Factur-X
 // CII XML as an associated file (PDF/A-3 "Alternative" relationship) while the
 // visible page stays simple (pdf-lib, no headless Chrome). The app's printable
-// HTML templates are deliberately untouched: this PDF is only produced per
-// customer when e-invoice emission is enabled.
+// HTML templates get their say through the optional template path: when a PDF
+// renderer is configured, the template-rendered invoice is stamped into the
+// hybrid instead (see stampRendererPdf and einvoice.service.ts); this layout
+// is the fallback whenever that path is unavailable or fails.
 // The file is PDF/A-3b, which ZUGFeRD and Factur-X require: the font is
 // embedded (a DejaVu Sans subset), an sRGB output intent is set, and the XMP
 // metadata carries the PDF/A identification plus the Factur-X extension schema
@@ -56,6 +58,8 @@ const TABLE_X = MARGIN;
 const TABLE_W = WIDTH;
 const RIGHT = PAGE_W - MARGIN; // right margin, 545
 const META_LABEL_X = RIGHT - 170;
+/** The lowest baseline of the content: below it sits the footer. */
+const BOTTOM = 54;
 
 const INK = rgb(0.1, 0.1, 0.1);
 const MUTED = rgb(0.45, 0.45, 0.45);
@@ -109,9 +113,15 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
   pdf.setModificationDate(created);
 
   pdf.registerFontkit(fontkit);
-  const { font: ttf, icc } = assets();
+  const { font: ttf } = assets();
   const font = await pdf.embedFont(ttf, { subset: true });
-  const page = pdf.addPage([PAGE_W, PAGE_H]);
+  let page = pdf.addPage([PAGE_W, PAGE_H]);
+  // Goes on at the top of a new page when the next `height` points don't fit.
+  const fit = (at: number, height = 0): number => {
+    if (at - height >= BOTTOM) return at;
+    page = pdf.addPage([PAGE_W, PAGE_H]);
+    return PAGE_H - MARGIN;
+  };
 
   let y = PAGE_H - MARGIN;
 
@@ -179,15 +189,13 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
   const buyerHeight = buyerLines.length * 13 + 12;
 
   // ---------- Line items table ----------
-  let tableY = buyerTop - buyerHeight - 6;
-  tableY = hline(page, tableY, true);
-
-  tableY -= 13;
-  tableHeader(page, font, tableY);
-  tableY -= 15;
-  tableY = hline(page, tableY, false);
-
-  tableY -= 20;
+  const tableTop = (at: number): number => {
+    hline(page, at, true);
+    tableHeader(page, font, at - 13);
+    hline(page, at - 28, false);
+    return at - 48;
+  };
+  let tableY = tableTop(buyerTop - buyerHeight - 6);
 
   const items = (data.items || []).map((it, i) => ({
     no: String(i + 1),
@@ -198,15 +206,21 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
   }));
 
   for (const it of items) {
-    text(page, it.no, 9, MARGIN + COL_POS, tableY, font, INK);
-    const descLines = wrapText(page, it.desc, font, 9, COL_QTY - COL_DESC - 45);
-    const descCount = descLines.split("\n").length;
-    lines(page, descLines, 9, MARGIN + COL_DESC, tableY, font, INK, 12);
-    // Numbers sit on the first line of the description.
-    right(page, it.qty, 9, MARGIN + COL_QTY, tableY, font, INK);
-    right(page, it.price, 9, MARGIN + COL_PRICE, tableY, font, INK);
-    right(page, it.total, 9, MARGIN + COL_TOTAL, tableY, font, INK);
-    tableY -= descCount * 12 + 8;
+    const descLines = wrapText(page, it.desc, font, 9, COL_QTY - COL_DESC - 45).split("\n");
+    for (const [i, line] of descLines.entries()) {
+      const at = fit(tableY);
+      tableY = at === tableY ? at : tableTop(at);
+      // Numbers sit on the first line of the description.
+      if (i === 0) {
+        text(page, it.no, 9, MARGIN + COL_POS, tableY, font, INK);
+        right(page, it.qty, 9, MARGIN + COL_QTY, tableY, font, INK);
+        right(page, it.price, 9, MARGIN + COL_PRICE, tableY, font, INK);
+        right(page, it.total, 9, MARGIN + COL_TOTAL, tableY, font, INK);
+      }
+      text(page, line, 9, MARGIN + COL_DESC, tableY, font, INK);
+      tableY -= 12;
+    }
+    tableY -= 8;
   }
 
   // ---------- Totals ----------
@@ -215,8 +229,7 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
     ? []
     : data.tax_breakdown.map((tax) => [taxLabel(tax), money(tax.tax_amount)]);
 
-  tableY -= 8;
-  tableY = drawTotals(page, font, tableY, [
+  const totalRows: Array<[string, string]> = [
     ["Zwischensumme", money(data.subtotal)],
     ...(data.discount_amount
       ? [
@@ -228,7 +241,12 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
         ]
       : []),
     ...taxRows,
-  ]);
+  ];
+  // Paid before the invoice was issued, as the XML says (BT-113 and BT-115).
+  const prepaid = data.prepaid_amount ?? 0;
+  // The totals stay together on one page.
+  tableY = fit(tableY - 8, totalRows.length * 13 + (prepaid ? 27 : 0));
+  tableY = drawTotals(page, font, tableY, totalRows);
   tableY = drawTotal(
     page,
     font,
@@ -237,9 +255,14 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
     money(data.total),
     10,
   );
+  if (prepaid) {
+    const paidRow = discountText(prepaid, currency, localeOverride, numberFormat);
+    tableY = drawTotals(page, font, tableY, [["Bereits beglichen", paidRow]]);
+    tableY = drawTotal(page, font, tableY, "Offener Betrag", money(data.total - prepaid), 10);
+  }
 
   if (data.kleinunternehmer) {
-    tableY -= 6;
+    tableY = fit(tableY - 6);
     tableY = lines(
       page,
       "Kleinunternehmer gemäß §19 Abs.1 UStG: keine Umsatzsteuer ausgewiesen.",
@@ -263,44 +286,121 @@ export async function buildEinvoicePdf(input: EinvoicePdfInput): Promise<Einvoic
     data.supplier.bank_details,
   ].filter((v): v is string => !!v);
   if (notes.length) {
-    tableY -= 10;
+    // The heading keeps its first line below it.
+    tableY = fit(tableY - 10, 13);
     tableY = lines(page, "Anmerkungen", 8, MARGIN, tableY, font, MUTED, 11);
     for (const n of notes) {
       tableY -= 2;
-      tableY = lines(page, wrapText(page, n, font, 9, TABLE_W), 9, MARGIN, tableY, font, INK, 12);
+      for (const line of wrapText(page, n, font, 9, TABLE_W).split("\n")) {
+        tableY = fit(tableY);
+        tableY = lines(page, line, 9, MARGIN, tableY, font, INK, 12);
+      }
     }
   }
 
   // ---------- Footer ----------
-  page.drawLine({
-    start: { x: MARGIN, y: 40 },
-    end: { x: MARGIN + TABLE_W, y: 40 },
-    thickness: 0.3,
-    color: FAINT,
-  });
-  text(
-    page,
-    `E-Rechnung (${isCredit ? "Gutschrift" : "Rechnung"} · ZUGFeRD/Factur-X) mit eingebettetem XML. Gesamt ${money(data.total)}`,
-    7,
-    MARGIN,
-    28,
-    font,
-    MUTED,
-  );
+  const pages = pdf.getPages();
+  for (const [i, sheet] of pages.entries()) {
+    sheet.drawLine({
+      start: { x: MARGIN, y: 40 },
+      end: { x: MARGIN + TABLE_W, y: 40 },
+      thickness: 0.3,
+      color: FAINT,
+    });
+    text(
+      sheet,
+      `E-Rechnung (${isCredit ? "Gutschrift" : "Rechnung"} · ZUGFeRD/Factur-X) mit eingebettetem XML. Gesamt ${money(data.total)}`,
+      7,
+      MARGIN,
+      28,
+      font,
+      MUTED,
+    );
+    if (pages.length > 1) {
+      right(sheet, `Seite ${i + 1} von ${pages.length}`, 7, RIGHT, 28, font, MUTED);
+    }
+  }
 
   // ---------- Embed Factur-X XML (PDF/A-3 associated file) ----------
-  const xmlFileName = input.xmlFileName || FACTURX_FILE_NAME;
+  await embedFacturXmlAndStampPdfA3(pdf, {
+    data,
+    facturXml,
+    xmlFileName: input.xmlFileName,
+    title,
+    subject,
+    created,
+  });
+
+  return { pdfBytes: await pdf.save(), pdfName: input.pdfName || `${data.invoice_number}.pdf` };
+}
+
+interface PdfA3Meta {
+  data: XmlInvoiceData;
+  /** Factur-X XML (CII) to embed as an associated file. */
+  facturXml: string;
+  /** Name used for the embedded file stream (default: factur-x.xml). */
+  xmlFileName?: string;
+  title: string;
+  subject: string;
+  created: Date;
+}
+
+/**
+ * Embeds the Factur-X XML as a PDF/A-3 associated file and stamps the PDF/A-3
+ * metadata (output intent, XMP with the Factur-X extension schema, trailer
+ * identifier). The built-in renderer draws its own pages and then calls this;
+ * the template path calls it on a renderer's output, so both end up as the
+ * same hybrid.
+ */
+async function embedFacturXmlAndStampPdfA3(pdf: PDFDocument, meta: PdfA3Meta): Promise<void> {
+  const { data, facturXml } = meta;
+  const isCredit = data.type === "credit_note";
+  const xmlFileName = meta.xmlFileName || FACTURX_FILE_NAME;
   await pdf.attach(utf8Bytes(facturXml), xmlFileName, {
     mimeType: "application/xml",
     description: `Factur-X ${isCredit ? "Gutschrift" : "Rechnung"} ${data.invoice_number}`,
-    creationDate: created,
-    modificationDate: created,
+    creationDate: meta.created,
+    modificationDate: meta.created,
     afRelationship: AFRelationship.Alternative,
   });
+  makePdfA3(pdf, {
+    title: meta.title,
+    subject: meta.subject,
+    created: meta.created,
+    icc: assets().icc,
+    xmlFileName,
+    fingerprint: facturXml,
+  });
+}
 
-  makePdfA3(pdf, { title, subject, created, icc, xmlFileName, fingerprint: facturXml });
-
-  return { pdfBytes: await pdf.save(), pdfName: input.pdfName || `${data.invoice_number}.pdf` };
+/**
+ * Stamps a renderer-produced PDF into the ZUGFeRD hybrid: the Factur-X XML as
+ * a PDF/A-3 associated file, the PDF/A-3 metadata, and a document info that
+ * tells the same story as the XMP. Throws when the renderer's output cannot
+ * be loaded as a PDF; the caller then falls back to the built-in renderer.
+ */
+export async function stampRendererPdf(input: {
+  data: XmlInvoiceData;
+  facturXml: string;
+  /** The visible layer: the renderer's PDF of the template-rendered invoice. */
+  pdfBytes: Uint8Array;
+  /** Name used for the embedded file stream (default: factur-x.xml). */
+  xmlFileName?: string;
+}): Promise<Uint8Array> {
+  const { data } = input;
+  const isCredit = data.type === "credit_note";
+  const created = new Date(Math.floor(Date.now() / 1000) * 1000);
+  const title = `${isCredit ? "Gutschrift" : "Rechnung"} ${data.invoice_number}`;
+  const subject = `${isCredit ? "Credit note" : "Invoice"} ${data.invoice_number}`;
+  const pdf = await PDFDocument.load(input.pdfBytes, { updateMetadata: false });
+  pdf.setTitle(title);
+  pdf.setSubject(subject);
+  pdf.setCreator("Inkvoice");
+  pdf.setProducer("Inkvoice");
+  pdf.setCreationDate(created);
+  pdf.setModificationDate(created);
+  await embedFacturXmlAndStampPdfA3(pdf, { ...input, title, subject, created });
+  return pdf.save();
 }
 
 // ---------- PDF/A-3b + Factur-X metadata ----------

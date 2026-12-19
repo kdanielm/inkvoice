@@ -466,6 +466,7 @@ export const api = {
     data?: {
       to?: string;
       cc?: string;
+      bcc?: string;
       subject?: string;
       message?: string;
       body?: string;
@@ -871,8 +872,10 @@ export const api = {
     request<{ success: boolean; data: any[] }>(`/quotes/${id}/instalments`),
   duplicateQuote: (id: string) =>
     request<{ success: boolean; data: any }>(`/quotes/${id}/duplicate`, { method: "POST" }),
-  getNextQuoteNumber: () =>
-    request<{ success: boolean; data: { number: string } }>("/quotes/next-number"),
+  getNextQuoteNumber: (customerId?: string) =>
+    request<{ success: boolean; data: { number: string } }>(
+      `/quotes/next-number${customerId ? `?customer_id=${customerId}` : ""}`,
+    ),
   getQuoteEmailDraft: (id: string) =>
     request<{ success: boolean; data: EmailDraft }>(`/quotes/${id}/email-draft`, {
       method: "POST",
@@ -882,6 +885,7 @@ export const api = {
     data?: {
       to?: string;
       cc?: string;
+      bcc?: string;
       subject?: string;
       message?: string;
       body?: string;

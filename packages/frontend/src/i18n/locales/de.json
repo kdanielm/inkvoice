@@ -442,6 +442,8 @@
     "contact_person": "Ansprechpartner",
     "contact_person_hint": "Wer im Unternehmen angesprochen wird. Steht auf Rechnungen und Angeboten unter dem Namen.",
     "email": "E-Mail",
+    "extra_emails": "Weitere E-Mail-Adressen",
+    "extra_emails_hint": "Für andere Abteilungen, durch Kommas getrennt. Wer eine Rechnung bekommt, wählen Sie beim Erstellen.",
     "phone": "Telefon",
     "no_customers": "Noch keine Kunden.",
     "empty_title": "Noch keine Kunden",
@@ -1205,7 +1207,7 @@
     "from_name_placeholder": "Firmenname",
     "reply_to": "Antwort-an-Adresse",
     "bcc": "Blindkopie (BCC)",
-    "bcc_hint": "Verborgene Kopien für jede ausgehende Rechnungs- und Angebots-E-Mail",
+    "bcc_hint": "Verborgene Kopien jeder E-Mail mit Rechnung, Angebot oder Zahlungserinnerung. Mehrere Adressen durch Kommas trennen.",
     "email_footer": "E-Mail-Fußzeile",
     "email_footer_placeholder": "Optionale Fußzeile für alle ausgehenden E-Mails",
     "email_templates": "E-Mail-Vorlagen",
@@ -1295,7 +1297,8 @@
     "token_day": "Tag",
     "token_seq4": "laufende Nummer, 4-stellig",
     "token_seq": "laufende Nummer",
-    "token_rand4": "4 Zufallsziffern"
+    "token_rand4": "4 Zufallsziffern",
+    "token_customer": "Initialen des Kunden"
   },
   "users": {
     "title": "Benutzer",
@@ -1907,6 +1910,8 @@
     "change": "Ändern",
     "from_customer": "Vom Kunden:",
     "customer_hint": "Nach Name oder E-Mail suchen oder einen neuen Kunden anlegen.",
+    "send_to": "Senden an",
+    "send_to_hint": "Erinnerungen und wiederkehrende Rechnungen, die aus dieser entstehen, gehen an dieselben Adressen.",
     "col_item": "Position",
     "col_price": "Preis",
     "col_amount": "Betrag",

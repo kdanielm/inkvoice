@@ -29,8 +29,10 @@ import {
   TransportHttpError,
   type TransportWebhookResult,
 } from "../services/einvoice-transports/types";
+import { createCreditNote, createInvoice, markSent } from "../services/invoice.service";
 import { getSetting, updateSettings } from "../services/settings.service";
 import { resetEnvCache } from "../utils/env";
+import { buildXmlInvoiceData } from "../xml/build-data";
 
 const TEST_DB = "./data/test-einvoice-transport.db";
 let app: Hono;
@@ -74,6 +76,7 @@ async function makeEnqueueableInvoice() {
     }),
   });
   invoiceId = ((await inv.json()) as any).data.id;
+  markSent(invoiceId);
 }
 
 // Minimal structured invoice payload for direct driver calls.
@@ -303,7 +306,13 @@ describe("enqueue preconditions (§9.2)", () => {
     });
     const invNoRecvId = ((await invNoRecv.json()) as any).data.id;
 
+    // A draft only has a placeholder number.
     let res = await authed(`/api/v1/einvoices/${invNoRecvId}/transmit`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as any).code).toBe("invoice_is_draft");
+    markSent(invNoRecvId);
+
+    res = await authed(`/api/v1/einvoices/${invNoRecvId}/transmit`, { method: "POST" });
     expect(res.status).toBe(422);
     expect(((await res.json()) as any).code).toBe("receiver_id_missing");
 
@@ -366,6 +375,7 @@ describe("enqueue preconditions (§9.2)", () => {
       }),
     });
     const invId = ((await inv.json()) as any).data.id;
+    markSent(invId);
 
     const res = await authed(`/api/v1/einvoices/${invId}/transmit`, { method: "POST" });
     expect(res.status).toBe(422);
@@ -911,23 +921,213 @@ describe("peppol.sh driver (stubbed fetch)", () => {
       name: "Seller BV",
       tax_id: "BE0123456789",
       peppol_id: "0208:A",
-      address: { street: "Hoofdstraat 5", city: "Brussel", postal_code: "1000" },
+      address: { street: "Hoofdstraat 5", city: "Brussel", postal_code: "1000", country: "BE" },
     });
     expect(body.to).toEqual({
       name: "Buyer BV",
       tax_id: "BE0123456789",
       peppol_id: "0208:B",
-      address: { street: "Kerkstraat 1", city: "Antwerpen", postal_code: "2000" },
+      address: { street: "Kerkstraat 1", city: "Antwerpen", postal_code: "2000", country: "BE" },
     });
     expect(body.lines).toEqual([
       { description: "Consulting", quantity: 1, unit: "C62", unit_price: 500, tax_rate: 21 },
     ]);
-    expect(body).not.toHaveProperty("amount_due");
+    expect(body.buyer_reference).toBe(body.number);
+    for (const key of ["amount_due", "tax_code", "payment_means"]) {
+      expect(body).not.toHaveProperty(key);
+    }
 
     // Paid in part before it was issued: the provider works out the rest.
     const ctx = sendCtx("INV-2");
     await peppolShTransport.send({ ...ctx, data: { ...ctx.data, prepaid_amount: 105 } });
     expect(JSON.parse(String(calls[1].init.body)).amount_due).toBe(500);
+  });
+
+  test("a document discount goes out per VAT rate, on a credit note in positive amounts", async () => {
+    updateSettings({ peppol_company_id: "com_abc" });
+    let body: any;
+    globalThis.fetch = (async (_url: unknown, init: unknown) => {
+      body = JSON.parse(String((init as RequestInit).body));
+      return new Response(JSON.stringify({ id: "prov-1", status: "queued" }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const send = (id: string, documentType: SendContext["documentType"]) =>
+      peppolShTransport.send({ ...sendCtx("x"), documentType, data: buildXmlInvoiceData(id) });
+    // The provider works out the total from what it gets.
+    const providerTotal = () => {
+      const net = new Map<number, number>();
+      const add = (rate: number, amount: number) => net.set(rate, (net.get(rate) ?? 0) + amount);
+      for (const l of body.lines) add(l.tax_rate, l.quantity * l.unit_price);
+      for (const a of body.allowances ?? []) add(a.tax_rate, -a.amount);
+      for (const c of body.charges ?? []) add(c.tax_rate, c.amount);
+      return [...net].reduce((sum, [rate, amount]) => sum + amount * (1 + rate / 100), 0);
+    };
+    const invoice = (lines: Array<[quantity: number, unit_price: number, tax_rate: number]>) =>
+      createInvoice({
+        customer_id: customerId,
+        issue_date: "2026-08-01",
+        currency: "EUR",
+        discount_type: "percentage",
+        discount_value: 10,
+        items: lines.map(([quantity, unit_price, tax_rate]) => ({
+          description: "Item",
+          quantity,
+          unit_price,
+          tax_rate,
+        })),
+      });
+    const lines = [
+      { description: "Item", quantity: 2, unit: "C62", unit_price: 100, tax_rate: 21 },
+      { description: "Item", quantity: 1, unit: "C62", unit_price: 50, tax_rate: 6 },
+    ];
+    const allowances = [
+      { amount: 20, reason: "Discount", tax_rate: 21 },
+      { amount: 5, reason: "Discount", tax_rate: 6 },
+    ];
+
+    const inv = invoice([
+      [2, 100, 21],
+      [1, 50, 6],
+    ]);
+    expect(inv.total).toBe(265.5);
+    await send(inv.id, "invoice");
+    expect(body).toMatchObject({ type: "invoice", lines, allowances });
+    expect(body).not.toHaveProperty("charges");
+    expect(providerTotal()).toBeCloseTo(inv.total, 2);
+
+    markSent(inv.id);
+    const credit = createCreditNote(inv.id);
+    if (!credit.success) throw new Error(credit.error);
+    expect(credit.data.total).toBe(-265.5);
+    await send(credit.data.id, "credit-note");
+    expect(body).toMatchObject({ type: "credit_note", lines, allowances });
+    expect(providerTotal()).toBeCloseTo(265.5, 2);
+
+    // Returned goods at another rate: the discount's share on them is a charge.
+    const mixed = invoice([
+      [1, 100, 21],
+      [-1, 20, 6],
+    ]);
+    await send(mixed.id, "invoice");
+    expect(body.allowances).toEqual([{ amount: 10, reason: "Discount", tax_rate: 21 }]);
+    expect(body.charges).toEqual([{ amount: 2, reason: "Discount", tax_rate: 6 }]);
+    expect(providerTotal()).toBeCloseTo(mixed.total, 2);
+  });
+
+  /** Sends the sample with other data and returns the request body. */
+  async function sentBody(
+    change: (data: SendContext["data"]) => Partial<SendContext["data"]>,
+    receiver?: SendContext["receiver"],
+  ): Promise<any> {
+    updateSettings({ peppol_company_id: "com_abc" });
+    let body: any;
+    globalThis.fetch = (async (_url: unknown, init: unknown) => {
+      body = JSON.parse(String((init as RequestInit).body));
+      return new Response(JSON.stringify({ id: "prov-1", status: "queued" }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const ctx = sendCtx("INV-9");
+    await peppolShTransport.send({
+      ...ctx,
+      ...(receiver && { receiver }),
+      data: { ...ctx.data, ...change(ctx.data) },
+    });
+    return body;
+  }
+
+  test("an invoice between two German companies carries what Germany asks for", async () => {
+    const german = (d: SendContext["data"]) => ({
+      supplier: {
+        ...d.supplier,
+        country: "DE",
+        email: "rechnung@example.de",
+        phone: "+49 30 1234567",
+        iban: "DE89 3704 0044 0532 0130 00",
+        bic: "COBADEFFXXX",
+      },
+      customer: { ...d.customer, country: "de" },
+    });
+    const body = await sentBody(german);
+    expect(body.from).toMatchObject({
+      contact_name: "Seller BV",
+      email: "rechnung@example.de",
+      phone: "+49 30 1234567",
+      address: { country: "DE" },
+    });
+    expect(body.payment_means).toEqual({
+      method: "bank_transfer",
+      iban: "DE89370400440532013000",
+      bic: "COBADEFFXXX",
+      reference: "INV-9",
+    });
+    expect(body.buyer_reference).toBe("INV-9");
+
+    // A public buyer's Leitweg-ID, from the customer or the PEPPOL ID itself.
+    const leitweg = "04011000-12345-34";
+    const known = await sentBody((d) => {
+      const { supplier, customer } = german(d);
+      return { supplier, customer: { ...customer, leitweg_id: leitweg } };
+    });
+    expect(known.buyer_reference).toBe(leitweg);
+    const addressed = await sentBody(german, { scheme: "0204", value: leitweg });
+    expect(addressed.buyer_reference).toBe(leitweg);
+
+    const noEmail = await sentBody((d) => {
+      const { supplier, customer } = german(d);
+      return { supplier: { ...supplier, email: null }, customer };
+    });
+    expect(noEmail.from).not.toHaveProperty("contact_name");
+
+    // Only one side in Germany: nothing extra.
+    const abroad = await sentBody((d) => ({ supplier: german(d).supplier }));
+    expect(abroad).not.toHaveProperty("payment_means");
+    expect(abroad.from).not.toHaveProperty("contact_name");
+  });
+
+  test("the VAT category goes out with its reason, and only one fits a document", async () => {
+    const untaxed = (...categories: string[]) => ({
+      tax_total: 0,
+      total: 500 * categories.length,
+      subtotal: 500 * categories.length,
+      items: categories.map((tax_category_code, i) => ({
+        ...sendCtx("x").data.items[0],
+        id: `i${i}`,
+        tax_rate: 0,
+        tax_amount: 0,
+        tax_category_code,
+      })),
+    });
+
+    const reverse = await sentBody(() => untaxed("AE"));
+    expect(reverse).toMatchObject({
+      tax_code: "AE",
+      vatex: "VATEX-EU-AE",
+      vatex_note: "Reverse charge",
+    });
+    const small = await sentBody(() => ({ ...untaxed("Z"), kleinunternehmer: true }));
+    expect(small).toMatchObject({
+      tax_code: "E",
+      vatex_note: "Kleinunternehmer gemäß § 19 UStG",
+    });
+    expect(small).not.toHaveProperty("vatex");
+    expect(await sentBody(() => untaxed("Z"))).not.toHaveProperty("tax_code");
+
+    // Not subject to VAT: no VAT IDs on the document (BR-O-02).
+    const outside = await sentBody((d) => ({
+      ...untaxed("O"),
+      supplier: { ...d.supplier, tax_number: "12/345/67890" },
+    }));
+    expect(outside).toMatchObject({ tax_code: "O", from: { tax_id: "12/345/67890" } });
+    expect(outside.to).not.toHaveProperty("tax_id");
+
+    // What the provider can't express is refused, not sent as something else.
+    for (const [categories, reason] of [
+      [["AE", "Z"], "one VAT category per document"],
+      [["K"], "no delivery address"],
+    ] as const) {
+      const refused = await sentBody(() => untaxed(...categories)).catch((e) => e);
+      expect(refused).toBeInstanceOf(TransportHttpError);
+      expect(refused.message).toContain(reason);
+      expect(refused.isRetryable()).toBe(false);
+    }
   });
 
   test("provisions the sender company lazily and caches its id", async () => {
@@ -953,6 +1153,7 @@ describe("peppol.sh driver (stubbed fetch)", () => {
     expect(calls[0].url).toBe("https://api.peppol.sh/v1/companies");
     const provision = JSON.parse(String(calls[0].init.body));
     expect(provision.name).toBe("Seller BV");
+    expect(provision.peppol_id).toBe("0208:A"); // refused without one
     expect(provision.tax_id).toBe("BE0123456789");
     expect(provision.country).toBe("BE");
     const sent = JSON.parse(String(calls[1].init.body));
@@ -965,6 +1166,15 @@ describe("peppol.sh driver (stubbed fetch)", () => {
       new Response("nope", { status: 400 })) as unknown as typeof fetch;
     await expect(peppolShTransport.send(sendCtx("INV"))).rejects.toMatchObject({
       statusCode: 400,
+    });
+
+    // The provider's own reason is what the send panel shows.
+    const missing = { code: "de_domestic_fields_missing", message: "from.phone is missing" };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: missing }), { status: 422 })) as unknown as typeof fetch;
+    await expect(peppolShTransport.send(sendCtx("INV"))).rejects.toMatchObject({
+      statusCode: 422,
+      message: "peppol.sh POST /v1/documents failed (422): from.phone is missing",
     });
 
     globalThis.fetch = (async () =>
@@ -1142,6 +1352,23 @@ describe("peppol.sh driver (stubbed fetch)", () => {
     });
     expect(prod.exists).toBe(true);
     expect(prod.documentTypes).toEqual([]);
+
+    // The sandbox checks receivers in sml, and its test receiver lists no types.
+    const key = process.env.PEPPOL_SH_API_KEY;
+    process.env.PEPPOL_SH_API_KEY = "ps_test_example";
+    resetEnvCache();
+    updateSettings({ peppol_environment: "test" });
+    try {
+      const sandbox = await peppolShTransport.lookupParticipant({
+        scheme: "0208",
+        value: "0456123456",
+      });
+      expect(sandbox.documentTypes).toEqual(["invoice", "credit-note"]);
+    } finally {
+      process.env.PEPPOL_SH_API_KEY = key;
+      resetEnvCache();
+      updateSettings({ peppol_environment: "production" });
+    }
 
     // 404 means "not on the network", not an error.
     globalThis.fetch = (async () =>
@@ -1354,6 +1581,7 @@ describe("France transport selection", () => {
       }),
     });
     frInvoiceId = ((await inv.json()) as any).data.id;
+    markSent(frInvoiceId);
   });
 
   test("enqueue resolves the france transport for a SIREN customer", async () => {

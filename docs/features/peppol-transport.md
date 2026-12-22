@@ -47,6 +47,10 @@ invisible until enabled. Enable it under **Settings → PEPPOL**, then:
 | `PEPPOL_SH_WEBHOOK_SECRET` | HMAC secret verifying the provider's status callbacks; without it they are refused |
 | `PEPPOL_SH_BASE_URL` | Override for sandbox or a self-hosted proxy. Must be https |
 
+To try it without sending anything for real, use a sandbox key (`ps_test_…`)
+with `PEPPOL_SH_BASE_URL=https://sandbox.peppol.sh`, and give a customer the
+sandbox's test receiver: scheme `0208`, identifier `1234567894`.
+
 ## Customer addressing
 
 Each customer stores a receiver identifier under **Customers → E-Rechnung**
@@ -54,6 +58,22 @@ Each customer stores a receiver identifier under **Customers → E-Rechnung**
 **Check PEPPOL** button that looks the participant up on the network and caches
 the result (24 h TTL). The invoice form warns inline when the selected customer
 was last checked as unreachable.
+
+## What goes out with the document
+
+- **Between two German companies** PEPPOL asks for your phone number, email
+  address and IBAN, so fill them in under **Settings → Business**.
+- **VAT ID**: peppol.sh has no field for a tax number (Steuernummer), so an
+  invoice with VAT or an exempt one needs your VAT ID.
+- **Buyer reference**: the customer's Leitweg-ID, or the invoice number when
+  there is none.
+- **Reverse charge and exempt invoices** carry their VAT category and the
+  reason. peppol.sh takes one category per document and has no delivery
+  address, so an invoice that mixes such lines with others, and an
+  intra-community supply of goods (category K), fail with a message instead of
+  going out with the wrong category.
+
+When the provider refuses a document, the transmission panel shows its reason.
 
 ## Delivery states
 

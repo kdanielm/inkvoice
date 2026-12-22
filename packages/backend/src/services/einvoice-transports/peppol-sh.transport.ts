@@ -12,8 +12,10 @@
 //                    peppol.sh dashboard before it can send)
 //   Send:            POST /v1/documents
 //                    Body: { company_id, idempotency_key, type, number,
-//                           issue_date, due_date, currency, from: Party,
-//                           to: Party, lines: LineItem[], note, amount_due }
+//                           issue_date, due_date, currency, buyer_reference,
+//                           from: Party, to: Party, lines: LineItem[],
+//                           allowances, charges, tax_code, vatex, vatex_note,
+//                           payment_means, note, amount_due }
 //                    200 → { id, status: "queued"|"sending"|"delivered"|"failed" }
 //   Lookup:          GET /v1/lookup/{scheme}:{value}?domain=sml|smk
 //                    200 → { participant_id, services: [{ document_type_id, ... }] }
@@ -42,9 +44,9 @@
 // is a one-file patch, and the fetch is injected for testability.
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { round2 } from "../../utils/currency";
 import { getEnv } from "../../utils/env";
 import { logger } from "../../utils/logger";
+import { cleanIban, type En16931VatGroup, prepareEn16931 } from "../../xml/en16931";
 import { getSetting, updateSettings } from "../settings.service";
 import {
   type EinvoiceTransport,
@@ -148,6 +150,11 @@ export const peppolShTransport: EinvoiceTransport = {
     const documentTypes = services
       .map((s) => mapDocumentType(s.document_type_id, s.document_type_name))
       .filter((t): t is "invoice" | "credit-note" => t !== null);
+    // The sandbox only asks that the receiver is registered. Its own test
+    // receiver, 0208:1234567894, lists no document types.
+    if (services.length === 0 && isSandboxKey()) {
+      documentTypes.push("invoice", "credit-note");
+    }
     return {
       exists: true,
       documentTypes: [...new Set(documentTypes)],
@@ -335,8 +342,9 @@ async function callApi(
       json = {};
     }
     if (!res.ok && !(opts.notFoundOk && res.status === 404)) {
+      const reason = (json.error as { message?: string } | undefined)?.message;
       throw new TransportHttpError(
-        `peppol.sh ${method} ${path} failed (${res.status})`,
+        `peppol.sh ${method} ${path} failed (${res.status})${reason ? `: ${reason}` : ""}`,
         res.status,
         text.slice(0, 4000),
       );
@@ -363,6 +371,7 @@ async function ensureCompanyId(ctx: SendContext): Promise<string> {
   const res = await callApi("POST", endpoints.companies(), {
     body: {
       name: supplier.name || "Inkvoice",
+      peppol_id: `${ctx.sender.scheme}:${ctx.sender.value}`,
       tax_id: supplier.tax_id ?? undefined,
       country: supplier.country ?? undefined,
       address:
@@ -391,6 +400,11 @@ async function ensureCompanyId(ctx: SendContext): Promise<string> {
 /** DocumentCreate body for POST /v1/documents (JSON-in; the provider builds UBL). */
 function buildDocumentBody(ctx: SendContext, companyId: string): Record<string, unknown> {
   const d = ctx.data;
+  // Credit notes in positive amounts, the document discount split per VAT rate.
+  const doc = prepareEn16931(d);
+  // Between two German companies Peppol asks for a contact and payment
+  // details (DE-R-001, -005, -006, -007).
+  const german = [d.supplier.country, d.customer.country].every((c) => c?.toUpperCase() === "DE");
   return {
     company_id: companyId,
     idempotency_key: ctx.transmissionId,
@@ -399,50 +413,112 @@ function buildDocumentBody(ctx: SendContext, companyId: string): Record<string, 
     issue_date: d.issue_date,
     due_date: d.due_date ?? undefined,
     currency: d.currency || "EUR",
+    // The Leitweg-ID of a German public buyer, else the invoice number as in
+    // XRechnung. Without one the provider writes "Unknown".
+    buyer_reference:
+      d.customer.leitweg_id ||
+      (ctx.receiver.scheme === "0204" ? ctx.receiver.value : d.invoice_number),
     from: {
       name: d.supplier.name,
-      tax_id: d.supplier.tax_id ?? d.supplier.tax_number ?? undefined,
+      tax_id: doc.sellerVatId ?? d.supplier.tax_number ?? undefined,
       peppol_id: `${ctx.sender.scheme}:${ctx.sender.value}`,
-      address:
-        d.supplier.city || d.supplier.street
-          ? {
-              street: d.supplier.street ?? undefined,
-              city: d.supplier.city ?? undefined,
-              postal_code: d.supplier.postal_code ?? undefined,
-            }
-          : undefined,
+      address: {
+        street: d.supplier.street ?? undefined,
+        city: d.supplier.city ?? undefined,
+        postal_code: d.supplier.postal_code ?? undefined,
+        country: d.supplier.country ?? undefined,
+      },
       email: d.supplier.email ?? undefined,
+      // Refused without an email, which hides what else is missing.
+      contact_name: german && d.supplier.email ? d.supplier.name : undefined,
+      phone: (german && d.supplier.phone) || undefined,
     },
     to: {
       name: d.customer.name,
-      tax_id: d.customer.tax_id ?? d.customer.tax_number ?? undefined,
+      tax_id: doc.buyerVatId ?? d.customer.tax_number ?? undefined,
       peppol_id: `${ctx.receiver.scheme}:${ctx.receiver.value}`,
-      address:
-        d.customer.city || d.customer.address_line1
-          ? {
-              street: d.customer.address_line1 ?? undefined,
-              city: d.customer.city ?? undefined,
-              postal_code: d.customer.postal_code ?? undefined,
-            }
-          : undefined,
+      address: {
+        street: d.customer.address_line1 ?? undefined,
+        city: d.customer.city ?? undefined,
+        postal_code: d.customer.postal_code ?? undefined,
+        country: d.customer.country ?? undefined,
+      },
       email: d.customer.email ?? undefined,
     },
-    lines: d.items.map((i) => ({
-      description: i.description,
-      quantity: i.quantity,
-      unit: mapUnitCode(i.unit),
-      unit_price: i.unit_price,
-      tax_rate: i.tax_rate,
+    lines: doc.lines.map((l) => ({
+      description: l.name,
+      quantity: l.quantity,
+      unit: mapUnitCode(l.unit),
+      unit_price: l.price,
+      tax_rate: l.rate,
     })),
+    allowances: discountShares(doc.groups.filter((g) => g.allowance > 0)),
+    // The share of a rate whose lines add up to less than zero.
+    charges: discountShares(doc.groups.filter((g) => g.allowance < 0)),
+    ...vatCategory(doc.groups),
+    payment_means: german
+      ? {
+          method: "bank_transfer",
+          iban: cleanIban(d.supplier.iban) || undefined,
+          bic: d.supplier.bic?.replace(/\s+/g, "") || undefined,
+          reference: d.invoice_number,
+        }
+      : undefined,
     note: d.notes ?? undefined,
     // Only for an invoice already paid in part or in full; it is the total otherwise.
-    amount_due: d.prepaid_amount ? round2(d.total - d.prepaid_amount) : undefined,
+    amount_due: doc.prepaid ? doc.due : undefined,
   };
 }
 
-/** Which SMP domain to query: smk (test) or sml (production). */
+/**
+ * The document's VAT category and exemption reason. The provider takes one
+ * category per document, so an invoice it can't express is refused here
+ * rather than sent as something else.
+ */
+function vatCategory(groups: En16931VatGroup[]) {
+  // Without one the provider uses S, or Z when every line is zero-rated.
+  if (groups.every((g) => g.category === "S" || g.category === "Z")) return {};
+  const [first] = groups;
+  if (groups.some((g) => g.category !== first.category)) {
+    throw new TransportHttpError(
+      "peppol.sh takes one VAT category per document. Put exempt and reverse charge lines on an invoice of their own.",
+      422,
+    );
+  }
+  if (first.category === "K") {
+    throw new TransportHttpError(
+      "peppol.sh can't send an intra-community supply (VAT category K): its API has no delivery address. Send this invoice by email instead.",
+      422,
+    );
+  }
+  return {
+    tax_code: first.category,
+    vatex: first.exemptionCode ?? undefined,
+    vatex_note: first.exemptionReason ?? undefined,
+  };
+}
+
+function discountShares(groups: En16931VatGroup[]) {
+  if (groups.length === 0) return undefined;
+  return groups.map((g) => ({
+    amount: Math.abs(g.allowance),
+    reason: "Discount",
+    tax_rate: g.rate,
+  }));
+}
+
+/** A sandbox key only ever reaches the provider's sandbox, which delivers nothing. */
+function isSandboxKey(): boolean {
+  return getEnv().PEPPOL_SH_API_KEY.startsWith("ps_test_");
+}
+
+/**
+ * Which SMP domain to query: smk (test) or sml (production). The sandbox looks
+ * receivers up in sml. With a live key, Test stays on smk, where real
+ * receivers are not found, so nothing goes out for real.
+ */
 function lookupDomain(): string {
-  return getSetting("peppol_environment") === "test" ? "smk" : "sml";
+  return getSetting("peppol_environment") === "test" && !isSandboxKey() ? "smk" : "sml";
 }
 
 /** Map the provider's full document-type ids to our vocabulary. */
